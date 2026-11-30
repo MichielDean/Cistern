@@ -77,8 +77,25 @@ type DashboardData struct {
 // how to handle it. TUI/dashboard callers may ignore the error and render
 // partial data; the --json CLI path propagates it to give scripts a clear
 // signal when infrastructure is broken.
+//
+// Dashboard-server callers that fetch on a cadence use
+// fetchDashboardDataWithConfig with a cfgCache-backed config instead, so a
+// hot loop does not re-parse cistern.yaml on every call; this variant parses
+// per call and is the right seam for one-shot callers (CLI, TUI poll).
 func fetchDashboardData(cfgPath, dbPath string) (*DashboardData, error) {
-	data := &DashboardData{
+	data := dashboardDataSkeleton()
+
+	cfg, err := aqueduct.ParseAqueductConfig(cfgPath)
+	if err != nil {
+		return data, fmt.Errorf("loading config: %w", err)
+	}
+	return fetchDashboardDataWithConfig(cfg, dbPath)
+}
+
+// dashboardDataSkeleton is the zero-value DashboardData with every
+// collection field pre-initialized so JSON consumers never receive a null.
+func dashboardDataSkeleton() *DashboardData {
+	return &DashboardData{
 		Cataractae:      []CataractaeInfo{},
 		UnassignedItems: []*cistern.Droplet{},
 		CisternItems:    []*cistern.Droplet{},
@@ -89,11 +106,18 @@ func fetchDashboardData(cfgPath, dbPath string) (*DashboardData, error) {
 		PoolReasons:     map[string]string{},
 		FetchedAt:       time.Now(),
 	}
+}
 
-	cfg, err := aqueduct.ParseAqueductConfig(cfgPath)
-	if err != nil {
-		return data, fmt.Errorf("loading config: %w", err)
+// fetchDashboardDataWithConfig loads queue state into a DashboardData from an
+// already-resolved *AqueductConfig. Callers must pass a config whose lifetime
+// outlives this call only — the config graph is read, never written, so a
+// cached (shared) value from a ConfigCache is safe to pass. See
+// fetchDashboardData for the error contract.
+func fetchDashboardDataWithConfig(cfg *aqueduct.AqueductConfig, dbPath string) (*DashboardData, error) {
+	if cfg == nil {
+		return dashboardDataSkeleton(), fmt.Errorf("ct: dashboard: config: nil *AqueductConfig")
 	}
+	data := dashboardDataSkeleton()
 
 	// Build aqueduct list and load cataractae chain for each repo.
 	type cataractaeEntry struct {

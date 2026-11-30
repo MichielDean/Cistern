@@ -2427,3 +2427,96 @@ func TestDashboardEventsSSE_UsesSharedFeed(t *testing.T) {
 		t.Fatal("fetcher never called")
 	}
 }
+
+// ── sharedDashboardFeed idle gate (-dvjfb) ──
+
+// With no subscriber the feed must do zero work: fetching dashboard data with
+// no consumer re-parses config and reopens the DB every tick for nobody.
+func TestSharedDashboardFeed_ZeroSubscribersSkipFetch(t *testing.T) {
+	const fast = 20 * time.Millisecond
+	var calls atomic.Int64
+	feed := newSharedDashboardFeed(func() (*DashboardData, error) {
+		calls.Add(1)
+		return &DashboardData{}, nil
+	}, fast, fast)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	feed.Start(ctx)
+
+	// ≥10 fast ticks' worth of runtime with nobody listening.
+	time.Sleep(10 * fast + 50 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Errorf("fetch calls = %d with zero subscribers, want 0 (idle gate must skip every fetch)", got)
+	}
+}
+
+// The gate never latches a sleeping feed: a subscriber arriving later sees
+// frames again within ≤2 fast ticks of joining.
+func TestSharedDashboardFeed_FetchResumesWhenSubscriberArrives(t *testing.T) {
+	const fast = 20 * time.Millisecond
+	var calls atomic.Int64
+	feed := newSharedDashboardFeed(func() (*DashboardData, error) {
+		calls.Add(1)
+		return &DashboardData{}, nil
+	}, fast, fast)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	feed.Start(ctx)
+
+	time.Sleep(10*fast + 50 * time.Millisecond) // idle stretch: no fetches
+	idleCalls := calls.Load()
+	if idleCalls != 0 {
+		t.Fatalf("idle gate not active: %d calls before first subscriber", idleCalls)
+	}
+
+	ch, cancelSub := feed.subscribe(context.Background())
+	defer cancelSub()
+
+	deadline := time.Now().Add(2*fast + 200 * time.Millisecond)
+	for {
+		select {
+		case msg, ok := <-ch:
+			if !ok {
+				t.Fatal("subscriber channel closed unexpectedly")
+			}
+			if msg.data == nil {
+				t.Fatal("resumed frame missing data")
+			}
+			return // frame received within the deadline: fetch resumed
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no frame within 2 fast ticks after subscribe; the gate latched the feed silent")
+		}
+	}
+}
+
+// After the last subscriber cancels, the feed stops fetching again within a
+// tick and never fetches again while it has zero subscribers.
+func TestSharedDashboardFeed_FetchStopsWhenLastSubscriberLeaves(t *testing.T) {
+	const fast = 20 * time.Millisecond
+	var calls atomic.Int64
+	feed := newSharedDashboardFeed(func() (*DashboardData, error) {
+		calls.Add(1)
+		return &DashboardData{}, nil
+	}, fast, fast)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	feed.Start(ctx)
+
+	_, cancelSub := feed.subscribe(context.Background())
+	time.Sleep(5 * fast)
+	duringCalls := calls.Load()
+	if duringCalls == 0 {
+		t.Fatal("feed never fetched while a subscriber was attached")
+	}
+	cancelSub()
+
+	// Give the unregistration a moment, then watch 10 full fast ticks.
+	time.Sleep(fast + 20*time.Millisecond)
+	afterCalls := calls.Load()
+	time.Sleep(10*fast + 50*time.Millisecond)
+	if got := calls.Load(); got != afterCalls {
+		t.Errorf("fetch calls after last subscriber left: %d → %d, want flat (gate must stop fetching once no one is listening)", afterCalls, got)
+	}
+}

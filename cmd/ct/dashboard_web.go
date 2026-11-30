@@ -1017,6 +1017,12 @@ type sharedDashboardFeed struct {
 	nextSubID int64
 	cache     *DashboardData
 
+	// wake nudges the idle run loop the moment the subscriber count goes
+	// 0 → 1, so a late subscriber sees frames on the next receive instead
+	// of waiting out a slow adaptive tick. Buffered (size 1): the signal is
+	// coalesced, never lost, and never blocks subscribe.
+	wake chan struct{}
+
 	started bool
 }
 
@@ -1041,6 +1047,7 @@ func newSharedDashboardFeed(fetcher func() (*DashboardData, error), fast, slow t
 		fast:    fast,
 		slow:    slow,
 		subs:    map[int64]*feedSubscriber{},
+		wake:    make(chan struct{}, 1),
 	}
 }
 
@@ -1103,10 +1110,20 @@ func (f *sharedDashboardFeed) subscribe(ctx context.Context) (<-chan feedMessage
 	}
 
 	f.mu.Lock()
+	wasEmpty := len(f.subs) == 0
 	s.id = f.nextSubID
 	f.nextSubID++
 	f.subs[s.id] = s
 	f.mu.Unlock()
+
+	// 0 → 1 transition: wake the gated run loop so fetches resume
+	// immediately rather than after the next (possibly slow) tick.
+	if wasEmpty {
+		select {
+		case f.wake <- struct{}{}:
+		default: // a wake is already pending: coalesce
+		}
+	}
 
 	// A subscriber whose request ends without cancel() must still be
 	// unregistered: watch its ctx and self-cancel.
@@ -1147,6 +1164,21 @@ func (f *sharedDashboardFeed) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-f.wake:
+		}
+		// Idle gate (-dvjfb): fetching dashboard data with zero subscribers
+		// re-parses the aqueduct config and reopens the DB every tick for
+		// nobody — the churn this loop exists to avoid. Ticks with no
+		// subscriber are free; the fetch only runs for real listeners. A
+		// 0 → 1 subscribe wakes this select so fetches resume immediately
+		// instead of waiting out a slow adaptive tick.
+		f.mu.Lock()
+		hasSubs := len(f.subs) > 0
+		f.mu.Unlock()
+		if !hasSubs {
+			continue
+		}
+		{
 			data, err := f.fetcher()
 			if err != nil {
 				f.broadcast(feedMessage{err: err})
@@ -1184,7 +1216,20 @@ func (f *sharedDashboardFeed) broadcast(msg feedMessage) {
 // tui may be nil; if so the /ws/tui endpoint closes connections immediately.
 // The optional trailing argument is the shared SSE feed's lifetime context.
 func newDashboardMuxInternal(cfgPath, dbPath string, tui *DashboardTUI, feedCtx ...context.Context) http.Handler {
-	return newDashboardMuxInternalWith(pickFeedCtx(feedCtx), cfgPath, dbPath, tui, fetchDashboardData, refreshInterval, idleRefreshInterval)
+	// One config cache for the whole mux; the cached fetcher closure binds
+	// it, so feed ticks and per-request dashboard data reads re-parse
+	// cistern.yaml only when the file's (mtime, size) changes on disk. This
+	// is the constructor-injection rule: the cache value lives with the mux,
+	// nothing package-level.
+	cfgCache := aqueduct.NewConfigCache()
+	cachedFetcher := func(path, db string) (*DashboardData, error) {
+		cfg, err := cfgCache.Parse(path)
+		if err != nil {
+			return nil, fmt.Errorf("ct: dashboard: config: %w", err)
+		}
+		return fetchDashboardDataWithConfig(cfg, db)
+	}
+	return newDashboardMuxInternalWith(pickFeedCtx(feedCtx), cfgPath, dbPath, tui, cachedFetcher, refreshInterval, idleRefreshInterval)
 }
 
 // newDashboardMuxInternalWith returns an http.Handler for the web dashboard with custom
@@ -1192,11 +1237,15 @@ func newDashboardMuxInternal(cfgPath, dbPath string, tui *DashboardTUI, feedCtx 
 // shared SSE feed's lifetime (server shutdown in production; per-test cancel
 // in tests, so no fetch loop is leaked after the test).
 func newDashboardMuxInternalWith(feedCtx context.Context, cfgPath, dbPath string, tui *DashboardTUI, fetcher func(cfg, db string) (*DashboardData, error), fastInterval, slowInterval time.Duration) http.Handler {
-	// Read dashboard config fresh at server start so a cistern.yaml edit
-	// followed by restarting ct dashboard --web takes effect without recompiling.
-	// This is the supported update path: edit cistern.yaml, restart the server.
+	// Read dashboard config fresh at server start (through the mux's cache so
+	// later per-request reads share the same staleness rule) — a cistern.yaml
+	// edit followed by restarting ct dashboard --web takes effect without
+	// recompiling. This is the supported update path: edit cistern.yaml,
+	// restart the server.
+	cfgCache := aqueduct.NewConfigCache()
+	resolveCfg := cfgCache.Parse
 	var cfg *aqueduct.AqueductConfig
-	if parsedCfg, err := aqueduct.ParseAqueductConfig(cfgPath); err == nil {
+	if parsedCfg, err := resolveCfg(cfgPath); err == nil {
 		cfg = parsedCfg
 	}
 
@@ -1580,7 +1629,7 @@ func newDashboardMuxInternalWith(feedCtx context.Context, cfgPath, dbPath string
 	apiMux.HandleFunc("GET /api/stats", handleGetStats(dbPath))
 
 	// Castellarius
-	apiMux.HandleFunc("GET /api/castellarius/status", handleCastellariusStatus(cfgPath, dbPath))
+	apiMux.HandleFunc("GET /api/castellarius/status", handleCastellariusStatus(fetcher, cfgPath, dbPath))
 	apiMux.HandleFunc("POST /api/castellarius/start", handleCastellariusStart())
 	apiMux.HandleFunc("POST /api/castellarius/stop", handleCastellariusStop())
 	apiMux.HandleFunc("POST /api/castellarius/restart", handleCastellariusRestart())
@@ -1599,7 +1648,7 @@ func newDashboardMuxInternalWith(feedCtx context.Context, cfgPath, dbPath string
 	mux.Handle("GET /debug/pprof/goroutine", goprof.Handler("goroutine"))
 
 	// Aqueducts
-	apiMux.HandleFunc("GET /api/aqueducts/{name}", handleGetAqueduct(cfgPath, dbPath))
+	apiMux.HandleFunc("GET /api/aqueducts/{name}", handleGetAqueduct(fetcher, resolveCfg, cfgPath, dbPath))
 
 	// Repos & Skills
 	apiMux.HandleFunc("GET /api/repos", handleGetRepos(cfgPath))
@@ -2699,7 +2748,11 @@ func handleGetStats(dbPath string) http.HandlerFunc {
 
 // ── Castellarius handlers ──
 
-func handleCastellariusStatus(cfgPath, dbPath string) http.HandlerFunc {
+// handleCastellariusStatus serves GET /api/castellarius/status. fetchData is
+// the mux's dashboard-data fetcher (mtime-cached config in production tests
+// the seam as injected); cfgPath/dbPath satisfy handlers that close over them
+// for the health-file path.
+func handleCastellariusStatus(fetchData func(string, string) (*DashboardData, error), cfgPath, dbPath string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type aqueductStatus struct {
 			Name         string  `json:"name"`
@@ -2717,7 +2770,7 @@ func handleCastellariusStatus(cfgPath, dbPath string) http.HandlerFunc {
 			CastellariusRunning bool             `json:"castellarius_running"`
 		}
 
-		data, _ := fetchDashboardData(cfgPath, dbPath)
+		data, _ := fetchData(cfgPath, dbPath)
 
 		hf, _ := castellarius.ReadHealthFile(filepath.Dir(dbPath))
 		running := hf != nil && hf.PID > 0
@@ -2779,7 +2832,11 @@ func handleCastellariusRestart() http.HandlerFunc {
 
 // ── Aqueduct detail handler ──
 
-func handleGetAqueduct(cfgPath, dbPath string) http.HandlerFunc {
+// handleGetAqueduct serves GET /api/aqueducts/{name}: the cataractae chain
+// for one aqueduct. fetchData and resolveCfg come from the mux constructor
+// (fetchDashboardData + ConfigCache.Parse in production, the injected seam in
+// tests) so per-request reads stop re-parsing cistern.yaml.
+func handleGetAqueduct(fetchData func(string, string) (*DashboardData, error), resolveCfg func(string) (*aqueduct.AqueductConfig, error), cfgPath, dbPath string) http.HandlerFunc {
 	type workflowStep struct {
 		Name     string `json:"name"`
 		Type     string `json:"type"`
@@ -2803,7 +2860,7 @@ func handleGetAqueduct(cfgPath, dbPath string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
 
-		data, _ := fetchDashboardData(cfgPath, dbPath)
+		data, _ := fetchData(cfgPath, dbPath)
 
 		var catInfo *CataractaeInfo
 		for i := range data.Cataractae {
@@ -2817,7 +2874,7 @@ func handleGetAqueduct(cfgPath, dbPath string) http.HandlerFunc {
 			return
 		}
 
-		cfg, cfgErr := aqueduct.ParseAqueductConfig(cfgPath)
+		cfg, cfgErr := resolveCfg(cfgPath)
 		var wfSteps []workflowStep
 		if cfgErr == nil {
 			for _, repo := range cfg.Repos {

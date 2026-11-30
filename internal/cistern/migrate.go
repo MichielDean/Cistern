@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"sync"
 	"strconv"
 	"strings"
 )
@@ -57,6 +58,13 @@ func loadMigrations() ([]migrationEntry, error) {
 	return migrations, nil
 }
 
+// loadMigrationsOnce hands runMigrations the frozen migration list: the
+// embedded FS is immutable at runtime and the list is cistern-specific (it
+// reads this package's migrations/*.sql), so once-wrapping it here is safe —
+// every cistern.New would otherwise re-read and re-copy the same files per
+// DB open.
+var loadMigrationsOnce = sync.OnceValues(loadMigrations)
+
 // legacyMigrationAliases maps old ad-hoc migration IDs to their numbered
 // equivalents. Databases that ran the old inline migrations will have these
 // IDs recorded, and we honour them so the numbered migrations don't re-run.
@@ -90,7 +98,7 @@ func runMigrations(db *sql.DB) error {
 		}
 	}
 
-	migrations, err := loadMigrations()
+	migrations, err := loadMigrationsOnce()
 	if err != nil {
 		return err
 	}
