@@ -924,26 +924,21 @@ func makeDashboardEventsHandler(feedCtx context.Context, cfgPath, dbPath string,
 			flusher.Flush()
 		}
 
-		// Subscribe instead of fetching per tick: the feed carries the
-		// ongoing traffic. Keep the wire contract's synchronous baseline:
-		// the feed's newest cached snapshot, else one initial fetch for this
-		// connection's lifetime (bounded by the SSE cap — never per tick, so
-		// the per-tick DB churn ci-y7pvo targets stays gone).
 		frames, cancel := feed.subscribe(r.Context())
 		defer cancel()
-		cached := feed.cachedData()
-		if cached == nil {
-			data, fetchErr := fetcher(cfgPath, dbPath)
-			if fetchErr != nil {
-				slog.Warn("dashboard-events: initial fetch failed; sending error frame",
-					"error", fetchErr)
-				sendError(fetchErr)
-				return
-			}
-			sendEvent(data)
-		} else {
-			sendEvent(cached)
+		// Keep the wire contract's synchronous baseline: the feed's newest
+		// cached snapshot, else a single-flight fetch (never per tick, so
+		// the per-tick DB churn ci-y7pvo targets stays gone). One-flight via
+		// baseline() — never a duplicate direct fetch racing the awakened
+		// run loop on the same database.
+		data, fetchErr := feed.baseline()
+		if fetchErr != nil {
+			slog.Warn("dashboard-events: initial fetch failed; sending error frame",
+				"error", fetchErr)
+			sendError(fetchErr)
+			return
 		}
+		sendEvent(data)
 
 		for {
 			select {
@@ -1017,6 +1012,12 @@ type sharedDashboardFeed struct {
 	nextSubID int64
 	cache     *DashboardData
 
+	// fetchMu serializes fetches so a cache-miss baseline (the SSE
+	// handler's first data frame) and the run loop's tick fetch never open
+	// the database concurrently — concurrent cistern.New on the same path
+	// races migrations and fails with "database is locked".
+	fetchMu sync.Mutex
+
 	// wake nudges the idle run loop the moment the subscriber count goes
 	// 0 → 1, so a late subscriber sees frames on the next receive instead
 	// of waiting out a slow adaptive tick. Buffered (size 1): the signal is
@@ -1057,6 +1058,30 @@ func (f *sharedDashboardFeed) cachedData() *DashboardData {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.cache
+}
+
+// baseline returns the newest cached snapshot, fetching exactly once (under
+// the feed's single-flight lock) on cache miss so a late subscriber always
+// gets a synchronous first frame even while the just-woken run loop is
+// between ticks. Successful results populate the cache; run-loop ticks keep
+// refreshing it afterwards.
+func (f *sharedDashboardFeed) baseline() (*DashboardData, error) {
+	if d := f.cachedData(); d != nil {
+		return d, nil
+	}
+	f.fetchMu.Lock()
+	defer f.fetchMu.Unlock()
+	if d := f.cachedData(); d != nil {
+		return d, nil
+	}
+	data, err := f.fetcher()
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.cache = data
+	f.mu.Unlock()
+	return data, nil
 }
 
 // Start launches the single run loop under ctx. Idempotent: later Starts are
@@ -1179,7 +1204,11 @@ func (f *sharedDashboardFeed) run(ctx context.Context) {
 			continue
 		}
 		{
+			// Serialize with baseline()'s cache-miss fetch: concurrent
+			// cistern.New opens on the same path race the schema migrations.
+			f.fetchMu.Lock()
 			data, err := f.fetcher()
+			f.fetchMu.Unlock()
 			if err != nil {
 				f.broadcast(feedMessage{err: err})
 				continue // keep prevData's hash baseline and the current interval
