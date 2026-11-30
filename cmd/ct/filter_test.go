@@ -156,6 +156,13 @@ func TestPrintFilterResult_JSONFormat(t *testing.T) {
 // TestFilterCmd_NewSession_RequiresTitle verifies that ct filter without --title
 // and without --resume returns an error mentioning --title.
 func TestFilterCmd_NewSession_RequiresTitle(t *testing.T) {
+	// Same package-var rule as TestFilterCmd_Resume_RequiresFeedback: reset
+	// any filter globals after each run so repeated package passes isolate.
+	t.Cleanup(func() {
+		filterTitle = ""
+		filterResume = ""
+		filterDescription = ""
+	})
 	err := execCmd(t, "filter")
 	if err == nil {
 		t.Fatal("expected error when --title is missing, got nil")
@@ -168,6 +175,13 @@ func TestFilterCmd_NewSession_RequiresTitle(t *testing.T) {
 // TestFilterCmd_Resume_RequiresFeedback verifies that ct filter --resume
 // without a feedback argument returns an error mentioning "feedback".
 func TestFilterCmd_Resume_RequiresFeedback(t *testing.T) {
+	// Cobra binds --resume into the package var while parsing, even though
+	// this command run then errors: reset it so later filter invocations
+	// (including a second -count pass of this test file) see an unpolluted
+	// flag set.
+	t.Cleanup(func() {
+		filterResume = ""
+	})
 	err := execCmd(t, "filter", "--resume", "some-session-id")
 	if err == nil {
 		t.Fatal("expected error when --resume without feedback, got nil")

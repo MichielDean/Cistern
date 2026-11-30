@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### cistern-web idle-gating and config caching (-dvjfb)
+
+Follow-up to the shared-SSE-feed OOM fix (ci-y7pvo): a live heap profile showed retention flat (~2MB inuse_space) — the remaining symptom was allocation churn. The shared feed fetched and re-parsed full dashboard data every tick even with zero SSE clients, and per-call config parsing (cistern.yaml + PERSONA files) plus per-DB-open migration re-reads dominated the churn. RSS plateaus ~60MB; no OOM since.
+
+**Operator-facing behavior:**
+- `cistern-web` no longer fetches dashboard data while zero SSE clients are connected — idle ticks are free. A new subscriber wakes the feed immediately (no wait for the next tick), and fetching stops again within a tick of the last subscriber leaving. The initial-frame-then-tick SSE stream is unchanged for clients.
+- cistern.yaml is re-parsed only when the file's (mtime, size) changes on disk; `GET /api/castellarius/status` and `GET /api/aqueducts/{name}` serve the cached config. Live edits to cistern.yaml still take effect on the next request, so the supported update path (edit + restart) is unchanged, and edits now also take effect without a restart.
+- No API, flag, or config format changes. Migration list is read once per process (embedded FS is immutable).
+
+**Key changes:**
+- `cmd/ct/dashboard_web.go` — idle gate in `sharedDashboardFeed.run` (skip fetch with zero subscribers; buffered `wake` channel on the 0→1 subscribe transition); mux-level `aqueduct.ConfigCache`-backed fetcher injected into `handleCastellariusStatus` and `handleGetAqueduct`
+- `internal/aqueduct/config_cache.go` — single-slot (path, mtime, size) `ConfigCache`; concurrent-safe, parse errors never cached, returned config is read-only shared state
+- `internal/cistern/migrate.go` — `sync.OnceValues(loadMigrations)`
+- Tests: feed fetch-count red-green tests (zero subscribers skip; resume on join; stop on leave), config-cache tests (pointer identity, mtime/size invalidation, error non-caching, single-slot eviction)
+
 ### Ingestion API CSV export (GET /droplets/export)
 
 The droplet ingestion API (`internal/delivery`) historically only accepted droplets — there was no way to read them back over HTTP. The ingestion handler now serves `GET /droplets/export` alongside `POST /droplets`, subject to the same Bearer-token and rate-limit rules. Droplets are returned as CSV by default (or `?format=json`), filtered by the optional `?repo=` and `?status=` query parameters, with the same formula-injection escaping and column layout as `ct droplet export` and the dashboard export endpoint.

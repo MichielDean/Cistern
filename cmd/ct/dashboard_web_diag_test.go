@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -182,9 +183,12 @@ func TestDashboardTUI_PendingBoundedWithoutMarker(t *testing.T) {
 // SSE streams, asserts the next is rejected with 503, then that closing one
 // frees a slot.
 func TestDashboardEventsSSE_ConnectionCapRejects(t *testing.T) {
-	fetcherCalls := 0
+	// The feed goroutine and each connecting handler's initial fetch both
+	// call the fetcher: count atomically, or -race flags a cross-goroutine
+	// race on the plain int.
+	var fetcherCalls atomic.Int64
 	fetcher := func(cfg, db string) (*DashboardData, error) {
-		fetcherCalls++
+		fetcherCalls.Add(1)
 		return &DashboardData{}, nil
 	}
 	ts := httptest.NewServer(newDashboardMuxWith("unused-cfg", "unused-db", fetcher, time.Hour, time.Hour))
