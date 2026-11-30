@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -488,5 +489,108 @@ func TestFetcher_Download_HTTPError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "HTTP 404") {
 		t.Errorf("error should mention HTTP status, got: %v", err)
+	}
+}
+
+func testFetcher(fails int, status func() int) (*Fetcher, *httptest.Server, *int) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls <= fails {
+			w.WriteHeader(status())
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("# skill")) //nolint:errcheck
+	}))
+	f := NewFetcher(srv.Client())
+	f.BackoffBase = time.Millisecond
+	return f, srv, &calls
+}
+
+func TestDownload_RetriesOnServerError_ThenSucceeds(t *testing.T) {
+	f, srv, calls := testFetcher(2, func() int { return http.StatusInternalServerError })
+	defer srv.Close()
+
+	err := f.download(t.TempDir()+"/skill/SKILL.md", srv.URL+"/SKILL.md")
+	if err != nil {
+		t.Fatalf("expected download to succeed after retries, got %v", err)
+	}
+	if *calls != 3 {
+		t.Fatalf("expected 3 HTTP attempts (2 retries), got %d", *calls)
+	}
+}
+
+func TestDownload_RetriesExhausted_ReturnsError(t *testing.T) {
+	f, srv, calls := testFetcher(99, func() int { return http.StatusBadGateway })
+	defer srv.Close()
+
+	err := f.download(t.TempDir()+"/skill/SKILL.md", srv.URL+"/SKILL.md")
+	if err == nil {
+		t.Fatal("expected error after exhausting retries, got nil")
+	}
+	if *calls != f.MaxRetries+1 {
+		t.Fatalf("expected 1 initial + %d retries, got %d attempts", f.MaxRetries, *calls)
+	}
+}
+
+func TestDownload_NoRetryOnClientError(t *testing.T) {
+	f, srv, calls := testFetcher(1, func() int { return http.StatusNotFound })
+	defer srv.Close()
+
+	err := f.download(t.TempDir()+"/skill/SKILL.md", srv.URL+"/SKILL.md")
+	if err == nil {
+		t.Fatal("expected error for 404, got nil")
+	}
+	if *calls != 1 {
+		t.Fatalf("expected no retry on 404, got %d attempts", *calls)
+	}
+}
+
+func TestDownload_RetriesOn429(t *testing.T) {
+	f, srv, calls := testFetcher(1, func() int { return http.StatusTooManyRequests })
+	defer srv.Close()
+
+	err := f.download(t.TempDir()+"/skill/SKILL.md", srv.URL+"/SKILL.md")
+	if err != nil {
+		t.Fatalf("expected download to succeed after 429 retry, got %v", err)
+	}
+	if *calls != 2 {
+		t.Fatalf("expected 2 attempts for one 429, got %d", *calls)
+	}
+}
+
+type failFirstTransport struct {
+	base  http.RoundTripper
+	calls *int
+}
+
+func (t *failFirstTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	*t.calls++
+	if *t.calls == 1 {
+		return nil, fmt.Errorf("connect: connection refused (injected)")
+	}
+	return t.base.RoundTrip(r)
+}
+
+func TestDownload_TransportFailure_Retried(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("# skill")) //nolint:errcheck
+	}))
+	defer srv.Close()
+
+	f := &Fetcher{
+		Client:      &http.Client{Transport: &failFirstTransport{base: http.DefaultTransport, calls: &calls}},
+		MaxRetries:  DefaultMaxRetries,
+		BackoffBase: time.Millisecond,
+	}
+	err := f.download(t.TempDir()+"/skill/SKILL.md", srv.URL+"/SKILL.md")
+	if err != nil {
+		t.Fatalf("expected download to succeed after transport retry, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 attempts (1 transport failure), got %d", calls)
 	}
 }

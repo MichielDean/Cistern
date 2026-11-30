@@ -12,6 +12,7 @@ package skills
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,7 +33,22 @@ var validName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // behaviour.
 type Fetcher struct {
 	Client *http.Client
+
+	// MaxRetries is the number of retry attempts after the initial request
+	// fails transiently (network error, 429, or 5xx). Zero means no retry.
+	MaxRetries int
+	// BackoffBase is the delay multiplier for the first retry; each subsequent
+	// retry doubles it. Zero selects DefaultBackoffBase.
+	BackoffBase time.Duration
 }
+
+const (
+	// DefaultMaxRetries is the default number of retry attempts.
+	DefaultMaxRetries = 3
+	// DefaultBackoffBase is the default delay before the first retry; it
+	// doubles per attempt.
+	DefaultBackoffBase = 250 * time.Millisecond
+)
 
 // NewFetcher creates a Fetcher with the given HTTP client. If client is nil,
 // a default client with a 30-second timeout is used.
@@ -40,7 +56,7 @@ func NewFetcher(client *http.Client) *Fetcher {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &Fetcher{Client: client}
+	return &Fetcher{Client: client, MaxRetries: DefaultMaxRetries, BackoffBase: DefaultBackoffBase}
 }
 
 // DefaultFetcher is the package-level fetcher used by Install, Update, and
@@ -231,14 +247,43 @@ func writeManifest(entries []ManifestEntry) error {
 
 // --- HTTP download ---
 
+// download performs a GET with retry and exponential backoff for transient
+// failures (connection errors and 429/5xx responses). Permanent failures
+// (4xx other than 429) return immediately.
 func (f *Fetcher) download(dest, url string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return fmt.Errorf("skills: mkdir %s: %w", filepath.Dir(dest), err)
 	}
 
+	maxRetries := f.MaxRetries
+	base := f.BackoffBase
+	if base <= 0 {
+		base = DefaultBackoffBase
+	}
+
+	var body []byte
+	var err error
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && attempt <= maxRetries {
+			time.Sleep(base << (attempt - 1)) //nolint:gosec -- bounded shift, base is small
+		}
+		body, err = f.downloadOnce(url)
+		if err == nil {
+			break
+		}
+		if !isTransient(err) || attempt >= maxRetries {
+			return err
+		}
+	}
+	return os.WriteFile(dest, body, 0o644)
+}
+
+// downloadOnce performs a single GET of the URL and returns its body, capped
+// at maxSkillSize bytes.
+func (f *Fetcher) downloadOnce(url string) ([]byte, error) {
 	req, err := http.NewRequest("GET", url, nil) //nolint:gosec -- URL comes from trusted user input
 	if err != nil {
-		return fmt.Errorf("skills: build request %s: %w", url, err)
+		return nil, fmt.Errorf("skills: build request %s: %w", url, err)
 	}
 	// Inject GH_TOKEN if set — for skills hosted in private GitHub repos.
 	if token := os.Getenv("GH_TOKEN"); token != "" {
@@ -246,21 +291,47 @@ func (f *Fetcher) download(dest, url string) error {
 	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
-		return fmt.Errorf("skills: fetch %s: %w", url, err)
+		return nil, fmt.Errorf("skills: fetch %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("skills: fetch %s: HTTP %d", url, resp.StatusCode)
+		return nil, statusError{url: url, code: resp.StatusCode}
 	}
 
 	limited := io.LimitReader(resp.Body, maxSkillSize+1)
 	data, err := io.ReadAll(limited)
 	if err != nil {
-		return fmt.Errorf("skills: read body from %s: %w", url, err)
+		return nil, fmt.Errorf("skills: read body from %s: %w", url, err)
 	}
 	if int64(len(data)) > maxSkillSize {
-		return fmt.Errorf("skills: SKILL.md from %s exceeds maximum size (%d bytes)", url, maxSkillSize)
+		return nil, fmt.Errorf("skills: SKILL.md from %s exceeds maximum size (%d bytes)", url, maxSkillSize)
 	}
-	return os.WriteFile(dest, data, 0o644)
+	return data, nil
+}
+
+// statusError is an HTTP status failure from a skill download; Retryable
+// classifies it as transient.
+type statusError struct {
+	url  string
+	code int
+}
+
+func (e statusError) Error() string {
+	return fmt.Sprintf("skills: fetch %s: HTTP %d", e.url, e.code)
+}
+
+// Retryable reports whether the HTTP failure is transient and worth retrying.
+func (e statusError) Retryable() bool {
+	return e.code == http.StatusTooManyRequests || e.code >= 500
+}
+
+// isTransient reports whether a download error is worth retrying: transport
+// failures and retryable HTTP statuses (429, 5xx) are; any other 4xx is not.
+func isTransient(err error) bool {
+	var se statusError
+	if errors.As(err, &se) {
+		return se.Retryable()
+	}
+	return true
 }
