@@ -1135,6 +1135,15 @@ func (f *sharedDashboardFeed) subscribe(ctx context.Context) (<-chan feedMessage
 	}
 
 	f.mu.Lock()
+	// A request whose context is already done must not register, wake the
+	// run loop, or trigger any tick fetch: hand back a closed channel so the
+	// handler's frame loop exits immediately and the feed stays idle.
+	if err := ctx.Err(); err != nil {
+		f.mu.Unlock()
+		s.cancel = func() {}
+		close(s.ch)
+		return s.ch, s.cancel
+	}
 	wasEmpty := len(f.subs) == 0
 	s.id = f.nextSubID
 	f.nextSubID++
@@ -1207,6 +1216,13 @@ func (f *sharedDashboardFeed) run(ctx context.Context) {
 			// Serialize with baseline()'s cache-miss fetch: concurrent
 			// cistern.New opens on the same path race the schema migrations.
 			f.fetchMu.Lock()
+			f.mu.Lock()
+			hasSubsNow := len(f.subs) > 0
+			f.mu.Unlock()
+			if !hasSubsNow {
+				f.fetchMu.Unlock()
+				continue
+			}
 			data, err := f.fetcher()
 			f.fetchMu.Unlock()
 			if err != nil {
