@@ -156,7 +156,9 @@ func TestDashboardWebMux_APIMethodNotAllowed(t *testing.T) {
 }
 
 func TestDashboardWebMux_EventsSSEHeaders(t *testing.T) {
-	mux := newDashboardMux(tempCfg(t), tempDB(t))
+	feedCtx, cancelFeed := context.WithCancel(context.Background())
+	defer cancelFeed()
+	mux := newDashboardMuxWith(tempCfg(t), tempDB(t), fetchDashboardData, refreshInterval, idleRefreshInterval, feedCtx)
 
 	// Pre-cancel the context so the SSE handler exits after sending the first event.
 	req := httptest.NewRequest(http.MethodGet, "/api/dashboard/events", nil)
