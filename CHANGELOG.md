@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Ingestion API CSV export (GET /droplets/export)
+
+The droplet ingestion API (`internal/delivery`) historically only accepted droplets — there was no way to read them back over HTTP. The ingestion handler now serves `GET /droplets/export` alongside `POST /droplets`, subject to the same Bearer-token and rate-limit rules. Droplets are returned as CSV by default (or `?format=json`), filtered by the optional `?repo=` and `?status=` query parameters, with the same formula-injection escaping and column layout as `ct droplet export` and the dashboard export endpoint.
+
+**Operator-facing behavior:**
+- `GET /droplets/export` — CSV by default (`Content-Disposition: attachment; filename="droplets.csv"`), `?format=json` for JSON (an empty result encodes as `[]`, always an array), `?format=` anything else → 400.
+- Auth + rate limit identical to ingestion: missing Bearer token → 401, limit exceeded → 429 with `Retry-After`. **Confidentiality warning:** like `POST /droplets`, the Bearer value is an opaque rate-limit bucket key, not a credential — any client that can reach the port and has not exceeded its rate limit can read the full droplet database (titles, descriptions, commit hashes, cataractae names) via export. Deploy the ingestion port on a trusted network only (loopback or behind an authenticating reverse proxy), or add real credential enforcement at the proxy, before enabling export via `SetLister`.
+- The export capability is opt-in: servers that construct the handler without calling `SetLister` serve 501 for export requests; the zero-coupling `DropletLister` interface is satisfied directly by `cistern.Client.List`.
+- CSV/JSON encoding, format validation, and formula-injection cell escaping moved to `internal/delivery` (`WriteDropletsCSV`, `CSVEscapeCell`, `ValidateExportFormat`); `cmd/ct` delegates to the shared implementations so all three export surfaces (CLI, dashboard, ingestion API) stay byte-identical.
+- `POST` to the export path returns 404 and creates nothing, so path-based method confusion cannot create droplets accidentally.
+
+**Key changes:**
+- `internal/delivery/handler.go` — method+path routing in `ServeHTTP`, `DropletLister` interface, `SetLister`, `serveExport` (auth, rate limit, filters, format negotiation)
+- `internal/delivery/export.go` / `export_test.go` — shared CSV writer + escaping + format validation, and endpoint tests (CSV rows/escaping, JSON, default format, invalid format, filters, 501, 401, rate limiting, lister errors, GET on non-export path)
+- `cmd/ct/export_csv.go` — thin delegates to `internal/delivery`; CLI and dashboard behavior unchanged
+
 ### Shared SSE feed + pprof snapshots (ci-y7pvo)
 
 Fixes the recurring `cistern-web` OOM kills that survived the ci-5n337 caps: every `/api/dashboard/events` SSE connection used to run its own dashboard-fetch loop, so a fleet of connected (and restarting) clients multiplied fetch work and memory. All clients are now served by one `sharedDashboardFeed` — a single background fetch cycle per tick that broadcasts the newest cached snapshot to every subscriber, with a single initial frame per connection (from the cache, or a fresh fetch on a cold start) and a lifetime bounded by the server shutdown context.
