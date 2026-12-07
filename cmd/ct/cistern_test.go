@@ -1581,3 +1581,19 @@ func TestEditInteractive_TitleWithNewlines(t *testing.T) {
 		t.Errorf("title round-trip failed: got %q, want %q", got.Title, multilineTitle)
 	}
 }
+
+func TestAllowDuplicateFlag(t *testing.T) {
+	flag := dropletAddCmd.Flags().Lookup("allow-duplicate")
+	if flag == nil {
+		t.Fatal("expected --allow-duplicate flag on dropletAddCmd")
+	}
+	if flag.Value.Type() != "bool" {
+		t.Errorf("flag type = %q, want bool", flag.Value.Type())
+	}
+	if flag.DefValue != "false" {
+		t.Errorf("flag default = %q, want false", flag.DefValue)
+	}
+	if addForced {
+		t.Errorf("addForced should default to false")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"regexp"
@@ -132,9 +133,72 @@ func (c *Client) generateID() (string, error) {
 	return c.prefix + "-" + string(b), nil
 }
 
+// ErrDuplicate is the sentinel wrapped by errors returned when a droplet's
+// repo + title matches an existing active droplet. Use errors.Is to detect it.
+var ErrDuplicate = errors.New("cistern: duplicate droplet")
+
+// normalizedTitle normalizes a title for exact-match dedup comparison:
+// trimmed ends, internal whitespace runs collapsed to a single space,
+// lowercased. Pure function; returns "" for empty or whitespace-only input.
+func normalizedTitle(title string) string {
+	return strings.ToLower(strings.Join(strings.Fields(title), " "))
+}
+
+// checkDuplicate reports an ErrDuplicate-wrapped error when an active droplet
+// (open or in_progress) in the same case-insensitive repo already has the
+// same whitespace/case-normalized title. Active droplets in 'pooled' status
+// are deliberately excluded: they are parked awaiting human triage, so a
+// retry surfaces as a new request the human can still triage.
+func (c *Client) checkDuplicate(repo, title string) error {
+	rows, err := c.db.Query(
+		`SELECT id, title FROM droplets
+		 WHERE repo = ? COLLATE NOCASE AND status IN ('open', 'in_progress')`,
+		repo,
+	)
+	if err != nil {
+		return fmt.Errorf("cistern: check duplicate in %s: %w", repo, err)
+	}
+	defer rows.Close()
+
+	want := normalizedTitle(title)
+	for rows.Next() {
+		var id, existing string
+		if err := rows.Scan(&id, &existing); err != nil {
+			return fmt.Errorf("cistern: check duplicate in %s: %w", repo, err)
+		}
+		if normalizedTitle(existing) == want && want != "" {
+			return fmt.Errorf("cistern: %w: duplicate of %s: an active droplet in repo %q already has this title (use --allow-duplicate to force it)", ErrDuplicate, id, repo)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("cistern: check duplicate in %s: %w", repo, err)
+	}
+	return nil
+}
+
 // Add creates a new droplet and returns it. Optional deps are dependency IDs
-// that must be delivered before this droplet can be dispatched.
+// that must be delivered before this droplet can be dispatched. Before
+// inserting, it refuses a droplet whose repo + whitespace/case-normalized
+// title already belongs to an active droplet (open or in_progress) in the
+// same repo, returning an error wrapping ErrDuplicate that names the
+// existing ID — e.g. "cistern: duplicate of bf-abc12: ...". Pass
+// --allow-duplicate on the CLI (or call AddForced) to bypass this guard.
 func (c *Client) Add(repo, title, description string, priority int, deps ...string) (*Droplet, error) {
+	if err := c.checkDuplicate(repo, title); err != nil {
+		return nil, err
+	}
+	return c.add(repo, title, description, priority, deps...)
+}
+
+// AddForced creates a new droplet exactly like Add, but bypasses the
+// duplicate-active-title guard. Use it only when an intentional duplicate
+// is desired.
+func (c *Client) AddForced(repo, title, description string, priority int, deps ...string) (*Droplet, error) {
+	return c.add(repo, title, description, priority, deps...)
+}
+
+// add performs the actual insert shared by Add and AddForced.
+func (c *Client) add(repo, title, description string, priority int, deps ...string) (*Droplet, error) {
 	id, err := c.generateID()
 	if err != nil {
 		return nil, fmt.Errorf("cistern: generate id: %w", err)

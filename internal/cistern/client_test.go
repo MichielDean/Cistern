@@ -2,6 +2,7 @@ package cistern
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -3741,5 +3742,112 @@ func TestMigration018_Idempotent(t *testing.T) {
 	c.db.QueryRow(`SELECT COUNT(*) FROM events WHERE droplet_id = ? AND event_type = ?`, item.ID, EventStall).Scan(&eventCount)
 	if eventCount != 1 {
 		t.Errorf("stall event count after idempotent run = %d, want 1", eventCount)
+	}
+}
+
+func TestAdd_RejectsDuplicateActiveSameRepo(t *testing.T) {
+	c := testClient(t)
+	first, err := c.Add("github.com/org/repo", "Fix the thing", "desc", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Add("github.com/org/repo", "Fix the thing", "other desc", 2)
+	if got != nil {
+		t.Errorf("expected nil droplet, got %+v", got)
+	}
+	if !errors.Is(err, ErrDuplicate) {
+		t.Errorf("err = %v, want ErrDuplicate", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "duplicate of "+first.ID) {
+		t.Errorf("err = %v, want it to name the existing ID %s", err, first.ID)
+	}
+	if err == nil || !strings.Contains(err.Error(), "use --allow-duplicate to force it") {
+		t.Errorf("err = %v, want mention of --allow-duplicate", err)
+	}
+	// No row was inserted: only the first one exists.
+	items, _ := c.List("", "")
+	for _, it := range items {
+		if it.Title == "other desc" {
+			t.Errorf("duplicate was inserted despite error")
+		}
+	}
+}
+
+func TestAdd_RejectsDuplicateCaseAndWhitespace(t *testing.T) {
+	c := testClient(t)
+	if _, err := c.Add("github.com/org/repo", "Fix the thing", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.Add("github.com/org/repo", "\tFIX  The   Thing ", "", 1)
+	if !errors.Is(err, ErrDuplicate) {
+		t.Errorf("err = %v, want ErrDuplicate for case/whitespace variant", err)
+	}
+}
+
+func TestAdd_AllowsDuplicateTitle_SameRepoInactive(t *testing.T) {
+	c := testClient(t)
+	first, err := c.Add("github.com/org/repo", "Fix the thing", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CloseItem(first.ID); err != nil {
+		t.Fatalf("close first: %v", err)
+	}
+	second, err := c.Add("github.com/org/repo", "Fix the thing", "", 1)
+	if err != nil {
+		t.Fatalf("expected re-add after delivery to succeed: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Errorf("expected a new droplet ID")
+	}
+}
+
+func TestAdd_AllowsDuplicateTitle_DifferentRepo(t *testing.T) {
+	c := testClient(t)
+	if _, err := c.Add("repo-a", "Fix the thing", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Add("repo-b", "Fix the thing", "", 1); err != nil {
+		t.Fatalf("expected same title in a different repo to succeed: %v", err)
+	}
+}
+
+func TestAdd_AllowsUniqueDissimilarTitles(t *testing.T) {
+	c := testClient(t)
+	if _, err := c.Add("repo-a", "fix login bug", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Add("repo-a", "fix login bug now", "", 1); err != nil {
+		t.Fatalf("expected dissimilar titles to both add: %v", err)
+	}
+}
+
+func TestAddForced_BypassesDuplicateGuard(t *testing.T) {
+	c := testClient(t)
+	first, err := c.Add("repo-a", "Fix the thing", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := c.AddForced("repo-a", "Fix the thing", "", 1)
+	if err != nil {
+		t.Fatalf("AddForced with identical active title: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Errorf("expected a new droplet ID")
+	}
+}
+
+func TestNormalizedTitle(t *testing.T) {
+	cases := map[string]string{
+		"Fix  The Thing":   "fix the thing",
+		"  FIX the\tthing": "fix the thing",
+		"":                 "",
+		"   ":              "",
+		"simple":           "simple",
+	}
+	for in, want := range cases {
+		if got := normalizedTitle(in); got != want {
+			t.Errorf("normalizedTitle(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
