@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1579,5 +1580,50 @@ func TestEditInteractive_TitleWithNewlines(t *testing.T) {
 	}
 	if got.Title != multilineTitle {
 		t.Errorf("title round-trip failed: got %q, want %q", got.Title, multilineTitle)
+	}
+}
+
+func TestAddCommand_DuplicateErrorSuggestsAllowDuplicateFlag(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "test.db")
+	t.Setenv("CT_DB", db)
+	// Point CT_CONFIG at a missing file so repo names pass through unchanged.
+	t.Setenv("CT_CONFIG", filepath.Join(dir, "aqueduct.yaml"))
+
+	addTitle = "Duplicate me"
+	addRepo = "github.com/test/repo"
+	addDescription = ""
+	addPriority = 1
+	addDependsOn = nil
+	defer func() {
+		addTitle = ""
+		addRepo = ""
+	}()
+
+	if err := dropletAddCmd.RunE(dropletAddCmd, nil); err != nil {
+		t.Fatalf("first add: %v", err)
+	}
+	err := dropletAddCmd.RunE(dropletAddCmd, nil)
+	if !errors.Is(err, cistern.ErrDuplicate) {
+		t.Fatalf("err = %v, want ErrDuplicate", err)
+	}
+	if !strings.Contains(err.Error(), "use --allow-duplicate to force it") {
+		t.Errorf("err = %v, want the CLI boundary to append the --allow-duplicate hint", err)
+	}
+}
+
+func TestAllowDuplicateFlag(t *testing.T) {
+	flag := dropletAddCmd.Flags().Lookup("allow-duplicate")
+	if flag == nil {
+		t.Fatal("expected --allow-duplicate flag on dropletAddCmd")
+	}
+	if flag.Value.Type() != "bool" {
+		t.Errorf("flag type = %q, want bool", flag.Value.Type())
+	}
+	if flag.DefValue != "false" {
+		t.Errorf("flag default = %q, want false", flag.DefValue)
+	}
+	if addForced {
+		t.Errorf("addForced should default to false")
 	}
 }

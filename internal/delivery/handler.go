@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"strconv"
@@ -148,6 +149,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	id, err := h.adder.Add(req.Title, req.Repo, req.Description, req.ExternalRef, req.Priority)
 	if err != nil {
+		if errors.Is(err, cistern.ErrDuplicate) {
+			// Surface the remote guard's own message (names the existing
+			// droplet) instead of a generic 500.
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}

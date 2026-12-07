@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,6 +45,7 @@ var (
 	addPriority    int
 	addRepo        string
 	addDependsOn   []string
+	addForced      bool
 )
 
 var dropletAddCmd = &cobra.Command{
@@ -67,8 +69,17 @@ var dropletAddCmd = &cobra.Command{
 		}
 		defer c.Close()
 
-		item, err := c.Add(repo, addTitle, addDescription, addPriority, addDependsOn...)
+		// Deliberate duplicates bypass the dedup guard via --allow-duplicate.
+		var item *cistern.Droplet
+		if addForced {
+			item, err = c.AddForced(repo, addTitle, addDescription, addPriority, addDependsOn...)
+		} else {
+			item, err = c.Add(repo, addTitle, addDescription, addPriority, addDependsOn...)
+		}
 		if err != nil {
+			if errors.Is(err, cistern.ErrDuplicate) {
+				return fmt.Errorf("%w (use --allow-duplicate to force it)", err)
+			}
 			return err
 		}
 		fmt.Printf("Droplet added to cistern. %s: %s\n", item.ID, item.Title)
@@ -1383,6 +1394,7 @@ func init() {
 	dropletAddCmd.Flags().IntVar(&addPriority, "priority", 2, "priority (1=highest)")
 	dropletAddCmd.Flags().StringVar(&addRepo, "repo", "", "target repository (required)")
 	dropletAddCmd.Flags().StringArrayVar(&addDependsOn, "depends-on", nil, "dependency droplet ID (repeatable)")
+	dropletAddCmd.Flags().BoolVar(&addForced, "allow-duplicate", false, "create the droplet even when an active droplet in the same repo already has this title")
 
 	dropletDepsCmd.Flags().StringVar(&depsAdd, "add", "", "add a dependency (dep ID)")
 	dropletDepsCmd.Flags().StringVar(&depsRemove, "remove", "", "remove a dependency (dep ID)")

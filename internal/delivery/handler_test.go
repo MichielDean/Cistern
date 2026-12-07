@@ -3,11 +3,14 @@ package delivery
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MichielDean/cistern/internal/cistern"
 )
 
 // fakeAdder is a test double for DropletAdder.
@@ -366,4 +369,22 @@ type captureAdder struct {
 func (a *captureAdder) Add(title, repo, description, externalRef string, priority int) (string, error) {
 	a.gotExternalRef = externalRef
 	return "ct-captured", nil
+}
+
+func TestHandler_DuplicateReturns409(t *testing.T) {
+	err := fmt.Errorf("cistern: %w: duplicate of ct-abc12: an active droplet already has this title", cistern.ErrDuplicate)
+	h := newTestHandler(t, &fakeAdder{err: err}, 100, 100)
+
+	body := `{"title":"my feature","repo":"github.com/org/repo"}`
+	req := httptest.NewRequest(http.MethodPost, "/droplets", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-token")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate, got %d", w.Code)
+	}
+	if body := w.Body.String(); !strings.Contains(body, "duplicate of ct-abc12") {
+		t.Errorf("body = %q, want the remote error text", body)
+	}
 }

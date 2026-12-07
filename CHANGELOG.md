@@ -17,6 +17,21 @@ Follow-up to the shared-SSE-feed OOM fix (ci-y7pvo): a live heap profile showed 
 - `internal/cistern/migrate.go` — `sync.OnceValues(loadMigrations)`
 - Tests: feed fetch-count red-green tests (zero subscribers skip; resume on join; stop on leave), config-cache tests (pointer identity, mtime/size invalidation, error non-caching, single-slot eviction)
 
+### Drop-time dedup guard (ci-6jglu)
+
+Scripted retries of `ct droplet add` (filter-driven filing, the llmem promoter, agent sessions) used to create exact-duplicate droplets — `ll-6hx04`/`ll-wcobz` landed 2 seconds apart. Adds are now guarded: inserting a droplet is refused when an active droplet in the **same repo** already has the same title (case-insensitive, whitespace-normalized — exact match only, near-identical paraphrases stay allowed). The refusal is `duplicate of <existing-id>`, so scripts can see and act on the original.
+
+**User-facing behavior:**
+- `ct droplet add` — duplicate of an `open` or `in_progress` droplet in the same repo is refused with `duplicate of <id>` plus the CLI hint `use --allow-duplicate to force it`. Pooled and delivered droplets stay outside the guard (parked/finished work never blocks a fresh add); `queued` does not exist in the status vocabulary (the TUI shows it as a label for `open`).
+- `ct droplet add --allow-duplicate` — creates the droplet anyway for intentional duplicates (e.g. re-run of the same spec in a different repo cycle). Use sparingly; the guard exists because dupes strand review effort.
+- Ingestion API — `POST /droplets` forwards the same refusal as `409 Conflict`, body `duplicate of <id>` with the CLI-only `--allow-duplicate` hint stripped at the API boundary. Behind the usual Bearer auth + rate limit.
+- GLOSSARY.md — "Duplicate droplet" defined.
+
+**Key changes:**
+- `internal/cistern/client.go` — `Client.Add` runs the duplicate SELECT and `INSERT` together inside a `BEGIN IMMEDIATE` transaction on a dedicated conn (check-then-insert is serialized — no TOCTOU window for concurrent identical adds). Normalization helper (`trim`/collapse-whitespace/`lowercase`); exported `ErrDuplicate` sentinel; `AddForced` delegates to the shared insert path. No schema migration, standard lib only.
+- `cmd/ct/cistern.go` — `--allow-duplicate` flag maps to `AddForced`; CLI-only hint attached to `ErrDuplicate` errors here.
+- `internal/delivery/handler.go` — maps `ErrDuplicate` to HTTP 409.
+
 ### Ingestion API CSV export (GET /droplets/export)
 
 The droplet ingestion API (`internal/delivery`) historically only accepted droplets — there was no way to read them back over HTTP. The ingestion handler now serves `GET /droplets/export` alongside `POST /droplets`, subject to the same Bearer-token and rate-limit rules. Droplets are returned as CSV by default (or `?format=json`), filtered by the optional `?repo=` and `?status=` query parameters, with the same formula-injection escaping and column layout as `ct droplet export` and the dashboard export endpoint.

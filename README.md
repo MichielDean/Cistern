@@ -726,7 +726,7 @@ The web dashboard exposes a REST API at `/api/` that mirrors all TUI operations.
 | `GET` | `/api/droplets` | List droplets (query params: `?repo=&status=&sort=&page=&per_page=&output=json`). Response: `{droplets, total, page, per_page}`. Sort: `priority` (default), `created_at`, `updated_at`, `title`. `per_page` capped at 500, defaults to 50 |
 | `GET` | `/api/droplets/search` | Search droplets (query params: `?query=&status=&priority=&page=&per_page=`). Response: `{droplets, total, page, per_page}`. `per_page` capped at 500, defaults to 50 |
 | `GET` | `/api/droplets/{id}` | Get single droplet detail |
-| `POST` | `/api/droplets` | Create droplet (JSON body: `repo`, `title`, `description`, `priority`, `complexity`, `depends_on`) |
+| `POST` | `/api/droplets` | Create droplet (JSON body: `repo`, `title`, `description`, `priority`, `complexity`, `depends_on`). Refused with `409 Conflict` when an active droplet in the same repo already has this title (case-insensitive, whitespace-normalized); the response body names the existing droplet ID |
 | `PATCH` | `/api/droplets/{id}` | Edit mutable fields (JSON body: `title`, `description`, `priority`, `complexity`) |
 | `POST` | `/api/droplets/{id}/rename` | Rename droplet (JSON body: `title`) |
 
@@ -926,6 +926,10 @@ ct droplet restart <id> --cataractae delivery --notes "..."     Re-enter with a 
 ct droplet purge --older-than 30d                                 Delete old delivered/pooled droplets
 ct droplet purge --older-than 24h --dry-run                       Preview what would be purged
 ct droplet pool <id> --notes "..."                               Mark a droplet pooled
+
+# Dedup guard — identical active titles are refused
+ct droplet add --title "Fix login bug" --repo myproject          Refused with 'duplicate of <id>' when an active droplet in this repo already has this title (case-insensitive, whitespace-normalized)
+ct droplet add --title "Fix login bug" --repo myproject --allow-duplicate  Create anyway (deliberate duplicate)
 
 # Tail — stream droplet events in real time
 ct droplet tail <id>                                        Show last 20 events and exit
