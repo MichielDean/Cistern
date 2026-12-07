@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -76,6 +77,9 @@ var dropletAddCmd = &cobra.Command{
 			item, err = c.Add(repo, addTitle, addDescription, addPriority, addDependsOn...)
 		}
 		if err != nil {
+			if errors.Is(err, cistern.ErrDuplicate) {
+				return fmt.Errorf("%w (use --allow-duplicate to force it)", err)
+			}
 			return err
 		}
 		fmt.Printf("Droplet added to cistern. %s: %s\n", item.ID, item.Title)

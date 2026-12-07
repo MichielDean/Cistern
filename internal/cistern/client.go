@@ -5,6 +5,7 @@
 package cistern
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	_ "embed"
@@ -137,6 +138,26 @@ func (c *Client) generateID() (string, error) {
 // repo + title matches an existing active droplet. Use errors.Is to detect it.
 var ErrDuplicate = errors.New("cistern: duplicate droplet")
 
+// queryer is satisfied by both *sql.DB and connAdapter for read queries.
+type queryer interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}
+
+// connAdapter adapts a *sql.Conn to the context-free executor and queryer
+// interfaces; *sql.Conn only exposes the contextful Exec/Query variants.
+type connAdapter struct {
+	conn *sql.Conn
+	ctx  context.Context
+}
+
+func (c connAdapter) Exec(query string, args ...any) (sql.Result, error) {
+	return c.conn.ExecContext(c.ctx, query, args...)
+}
+
+func (c connAdapter) Query(query string, args ...any) (*sql.Rows, error) {
+	return c.conn.QueryContext(c.ctx, query, args...)
+}
+
 // normalizedTitle normalizes a title for exact-match dedup comparison:
 // trimmed ends, internal whitespace runs collapsed to a single space,
 // lowercased. Pure function; returns "" for empty or whitespace-only input.
@@ -146,11 +167,13 @@ func normalizedTitle(title string) string {
 
 // checkDuplicate reports an ErrDuplicate-wrapped error when an active droplet
 // (open or in_progress) in the same case-insensitive repo already has the
-// same whitespace/case-normalized title. Active droplets in 'pooled' status
-// are deliberately excluded: they are parked awaiting human triage, so a
-// retry surfaces as a new request the human can still triage.
-func (c *Client) checkDuplicate(repo, title string) error {
-	rows, err := c.db.Query(
+// same whitespace/case-normalized title. It runs on the connection (or
+// transaction) passed as q so the caller can keep it inside its own
+// check-then-act transaction. Active droplets in 'pooled' status are
+// deliberately excluded: they are parked awaiting human triage, so a retry
+// surfaces as a new request the human can still triage.
+func (c *Client) checkDuplicate(q queryer, repo, title string) error {
+	rows, err := q.Query(
 		`SELECT id, title FROM droplets
 		 WHERE repo = ? COLLATE NOCASE AND status IN ('open', 'in_progress')`,
 		repo,
@@ -167,7 +190,7 @@ func (c *Client) checkDuplicate(repo, title string) error {
 			return fmt.Errorf("cistern: check duplicate in %s: %w", repo, err)
 		}
 		if normalizedTitle(existing) == want && want != "" {
-			return fmt.Errorf("cistern: %w: duplicate of %s: an active droplet in repo %q already has this title (use --allow-duplicate to force it)", ErrDuplicate, id, repo)
+			return fmt.Errorf("cistern: %w: duplicate of %s: an active droplet in repo %q already has this title", ErrDuplicate, id, repo)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -184,21 +207,49 @@ func (c *Client) checkDuplicate(repo, title string) error {
 // existing ID — e.g. "cistern: duplicate of bf-abc12: ...". Pass
 // --allow-duplicate on the CLI (or call AddForced) to bypass this guard.
 func (c *Client) Add(repo, title, description string, priority int, deps ...string) (*Droplet, error) {
-	if err := c.checkDuplicate(repo, title); err != nil {
-		return nil, err
-	}
-	return c.add(repo, title, description, priority, deps...)
+	return c.add(repo, title, description, priority, true, deps...)
 }
 
 // AddForced creates a new droplet exactly like Add, but bypasses the
 // duplicate-active-title guard. Use it only when an intentional duplicate
 // is desired.
 func (c *Client) AddForced(repo, title, description string, priority int, deps ...string) (*Droplet, error) {
-	return c.add(repo, title, description, priority, deps...)
+	return c.add(repo, title, description, priority, false, deps...)
 }
 
-// add performs the actual insert shared by Add and AddForced.
-func (c *Client) add(repo, title, description string, priority int, deps ...string) (*Droplet, error) {
+// add performs the actual insert shared by Add and AddForced. When guarded
+// is true, the duplicate check runs inside the same BEGIN IMMEDIATE
+// transaction as the insert, so the check-then-insert sequence is serialized
+// under the SQLite write lock: concurrent identical adds cannot both pass
+// the check and both insert.
+func (c *Client) add(repo, title, description string, priority int, guarded bool, deps ...string) (*Droplet, error) {
+	ctx := context.Background()
+	conn, err := c.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cistern: acquire connection: %w", err)
+	}
+	defer conn.Close() //nolint:errcheck
+	exec := connAdapter{conn: conn, ctx: ctx}
+
+	// BEGIN IMMEDIATE takes the write lock up front so the guarded check and
+	// the insert see one consistent snapshot; concurrent writers block on
+	// _busy_timeout instead of interleaving reads with someone else's commit.
+	if _, err := exec.Exec("BEGIN IMMEDIATE"); err != nil {
+		return nil, fmt.Errorf("cistern: begin tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			exec.Exec("ROLLBACK") //nolint:errcheck
+		}
+	}()
+
+	if guarded {
+		if err := c.checkDuplicate(exec, repo, title); err != nil {
+			return nil, err
+		}
+	}
+
 	id, err := c.generateID()
 	if err != nil {
 		return nil, fmt.Errorf("cistern: generate id: %w", err)
@@ -207,7 +258,7 @@ func (c *Client) add(repo, title, description string, priority int, deps ...stri
 	// Validate dep IDs before inserting.
 	for _, dep := range deps {
 		var exists int
-		if err := c.db.QueryRow(`SELECT COUNT(*) FROM droplets WHERE id = ?`, dep).Scan(&exists); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM droplets WHERE id = ?`, dep).Scan(&exists); err != nil {
 			return nil, fmt.Errorf("cistern: validate dep %s: %w", dep, err)
 		}
 		if exists == 0 {
@@ -215,14 +266,8 @@ func (c *Client) add(repo, title, description string, priority int, deps ...stri
 		}
 	}
 
-	tx, err := c.db.Begin()
-	if err != nil {
-		return nil, fmt.Errorf("cistern: begin tx: %w", err)
-	}
-	defer tx.Rollback()
-
 	now := time.Now().UTC()
-	if _, err = tx.Exec(
+	if _, err = exec.Exec(
 		`INSERT INTO droplets (id, repo, title, description, priority, status, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, 'open', ?, ?)`,
 		id, repo, title, description, priority, now, now,
@@ -231,7 +276,7 @@ func (c *Client) add(repo, title, description string, priority int, deps ...stri
 	}
 
 	for _, dep := range deps {
-		if _, err := tx.Exec(
+		if _, err := exec.Exec(
 			`INSERT INTO droplet_dependencies (droplet_id, depends_on) VALUES (?, ?)`,
 			id, dep,
 		); err != nil {
@@ -244,13 +289,14 @@ func (c *Client) add(repo, title, description string, priority int, deps ...stri
 		"title":    title,
 		"priority": priority,
 	})
-	if err := c.recordEvent(tx, id, EventCreate, string(createPayload)); err != nil {
+	if err := c.recordEvent(exec, id, EventCreate, string(createPayload)); err != nil {
 		return nil, err
 	}
 
-	if err := tx.Commit(); err != nil {
+	if _, err := exec.Exec("COMMIT"); err != nil {
 		return nil, fmt.Errorf("cistern: commit: %w", err)
 	}
+	committed = true
 
 	return &Droplet{
 		ID:          id,

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -3761,8 +3762,8 @@ func TestAdd_RejectsDuplicateActiveSameRepo(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "duplicate of "+first.ID) {
 		t.Errorf("err = %v, want it to name the existing ID %s", err, first.ID)
 	}
-	if err == nil || !strings.Contains(err.Error(), "use --allow-duplicate to force it") {
-		t.Errorf("err = %v, want mention of --allow-duplicate", err)
+	if err == nil || strings.Contains(err.Error(), "--allow-duplicate") {
+		t.Errorf("err = %v, want a CLI-neutral message (the --allow-duplicate hint belongs to the CLI boundary)", err)
 	}
 	// No row was inserted: only the first one exists.
 	items, _ := c.List("", "")
@@ -3770,6 +3771,45 @@ func TestAdd_RejectsDuplicateActiveSameRepo(t *testing.T) {
 		if it.Title == "other desc" {
 			t.Errorf("duplicate was inserted despite error")
 		}
+	}
+}
+
+func TestAdd_ConcurrentIdenticalAdds_InsertExactlyOne(t *testing.T) {
+	c := testClient(t)
+
+	const workers = 4
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = c.Add("github.com/org/repo", "Concurrent title", "", 1)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	succeeded := 0
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+		} else if !errors.Is(err, ErrDuplicate) {
+			t.Errorf("worker error = %v, want ErrDuplicate", err)
+		}
+	}
+	if succeeded != 1 {
+		t.Errorf("workers that succeeded = %d, want exactly 1", succeeded)
+	}
+
+	var count int
+	if err := c.db.QueryRow(`SELECT COUNT(*) FROM droplets WHERE repo = ? AND title = ?`, "github.com/org/repo", "Concurrent title").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Errorf("rows with the duplicated title = %d, want 1", count)
 	}
 }
 
