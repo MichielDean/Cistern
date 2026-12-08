@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### 48h soak verification of cistern-web memory stability (ci-a2k8t)
+
+The cistern-web memory-investigation droplet closed with a documented no-fix verdict: a 48-hour soak under sustained synthetic dashboard load showed RSS flat within noise (600 samples, 45–62 MiB, slope 0.067 MiB/h against a 0.5 MiB/h noise budget; zero OOM hits and zero service restarts over the window), confirming the earlier OOM fixes (shared-SSE-feed and idle-gating/config caching) landed the leak.
+
+**Operator-facing behavior:** none — no API, config, or service changes. Supporting artifacts committed for evidence and reproducibility:
+- `test/web-diag-load.sh` — soak/load harness: sustained SSE + memstats polling against a live `ct dashboard --web` instance, per-interval sampling to CSV.
+- `test/webdiag-soak-summary.sh` — durable verdict script: linear RSS slope over the CSV, journal OOM/kill counts, and user-systemd-service restart/active-since checks (`systemctl --user show`); prints the pass/fail NO-LEAK summary line.
+- `docs/web-diag-soak-48h-summary-ci-a2k8t.txt` — the recorded 48h window summary.
+
+The RSS-budget alerting in the web-diag sampler (see the RSS-threshold alerting entry below) remains the standing regression guard; the soak establishes the baseline it defends. Host-pressure observations (chrome/rtk/node contention) were noted as ambient context and are explicitly out of scope.
+
 ### cistern-web idle-gating and config caching (-dvjfb)
 
 Follow-up to the shared-SSE-feed OOM fix (ci-y7pvo): a live heap profile showed retention flat (~2MB inuse_space) — the remaining symptom was allocation churn. The shared feed fetched and re-parsed full dashboard data every tick even with zero SSE clients, and per-call config parsing (cistern.yaml + PERSONA files) plus per-DB-open migration re-reads dominated the churn. RSS plateaus ~60MB; no OOM since.

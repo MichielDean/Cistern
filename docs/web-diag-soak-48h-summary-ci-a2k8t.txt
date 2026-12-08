@@ -1,4 +1,4 @@
-# web-diag 48h+ soak summary — generated 2026-12-08T19:50:07Z
+# web-diag 48h+ soak summary — generated 2026-12-08T19:55:07Z
 harness: test/web-diag-load.sh -u http://127.0.0.1:5737 -d 180000 -c 4 -i 300 -s /var/tmp/webdiag-2d.csv
 samples: 600
 rss slope: 0.00561079 MiB/sample; per-hour: 0.0673295 MiB/h
@@ -7,4 +7,4 @@ NO-LEAK: flat within noise budget (<0.5 MiB/h) — document completed window as 
 verdict: NO-LEAK: flat within noise budget (<0.5 MiB/h) — document completed window as basis for no-fix
 journal oom/killed hits (last 3d): 0
 service restarts: 0
-service active since: 
+service active since: Mon 2026-11-30 16:43:57 MST
