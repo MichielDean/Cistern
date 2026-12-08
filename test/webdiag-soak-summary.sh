@@ -36,8 +36,8 @@ verdict=/var/tmp/webdiag-verdict
     fi
   fi
   echo "journal oom/killed hits (last 3d): $(journalctl --user -u cistern-web.service --since '-3d' 2>/dev/null | grep -c -i 'oom\|killed')"
-  echo "service restarts: $(systemctl show cistern-web.service -p NRestarts --value 2>/dev/null)"
-  echo "service active since: $(systemctl show cistern-web.service -p ActiveEnterTimestamp --value 2>/dev/null)"
+  echo "service restarts: $(systemctl --user show cistern-web.service -p NRestarts --value 2>/dev/null)"
+  echo "service active since: $(systemctl --user show cistern-web.service -p ActiveEnterTimestamp --value 2>/dev/null)"
 } > "$summary" 2>&1
 
 ct droplet note ci-a2k8t "48h+ web-diag soak window complete; summary: $(tr '\n' ';' < "$summary")" || true
