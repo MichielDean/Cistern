@@ -1,4 +1,4 @@
-# web-diag 48h+ soak summary — generated 2026-12-08T19:54:27Z
+# web-diag 48h+ soak summary — generated 2026-12-08T19:55:07Z
 harness: test/web-diag-load.sh -u http://127.0.0.1:5737 -d 180000 -c 4 -i 300 -s /var/tmp/webdiag-2d.csv
 samples: 600
 rss slope: 0.00561079 MiB/sample; per-hour: 0.0673295 MiB/h
